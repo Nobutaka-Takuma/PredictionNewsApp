@@ -1,0 +1,250 @@
+// 未来イベントデータベース (Future Events DB)
+//
+// 開発は SQLite。本番で Postgres に切り替える場合は provider を "postgresql" に
+// 変更し、DATABASE_URL を差し替えるだけでスキーマはそのまま使える。
+// (SQLite は enum 非対応のため、状態値はすべて String + 定数で表現している)
+
+// 接続 URL は prisma.config.ts 側で定義する (Prisma 7)
+datasource db {
+  provider = "sqlite"
+}
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+/// クロール対象の情報ソース（官公庁 / 日銀 / 企業IR など）
+model Source {
+  id          String  @id @default(cuid())
+  name        String
+  /// RSS のフィード URL、または HTML の一覧ページ URL
+  url         String  @unique
+  /// "RSS" | "HTML" | "MANUAL"
+  kind        String  @default("RSS")
+  /// 発表主体の表示名（例: 日本銀行 / 総務省 / トヨタ自動車）
+  publisher   String
+  /// このソースから来たイベントの既定カテゴリ slug
+  defaultCategorySlug String?
+  /// HTML ソース用: 一覧アイテムを選択する CSS セレクタ
+  itemSelector String?
+  linkSelector String?
+  enabled     Boolean @default(true)
+
+  lastFetchedAt DateTime?
+  lastError     String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  events     Event[]
+  ingestRuns IngestRun[]
+
+  @@index([enabled])
+}
+
+/// イベントのカテゴリ（政治 / 経済指標 / 企業決算 …）
+model Category {
+  id          String  @id @default(cuid())
+  slug        String  @unique
+  name        String
+  description String?
+  /// 一覧での並び順（小さいほど上）
+  sortOrder   Int     @default(100)
+  /// カテゴリカラー（Tailwind 用の任意トークン）
+  colorToken  String  @default("slate")
+
+  createdAt DateTime @default(now())
+
+  events Event[]
+}
+
+/// 未来に起こる予定・決定事項ひとつ
+model Event {
+  id      String @id @default(cuid())
+  /// SEO 用の URL slug。1イベント=1ページ。
+  slug    String @unique
+
+  title   String
+  /// 一覧・meta description 用の短い要約（120〜160字）
+  summary String
+  /// 詳細ページ本文（Markdown 相当のプレーンテキスト）
+  body    String?
+
+  /// 発表・開催予定日時（UTC 保存、表示は JST）
+  scheduledAt        DateTime
+  /// 日時の確度: "EXACT"(時刻まで) | "DAY"(日まで) | "MONTH"(月まで) | "QUARTER"(四半期)
+  scheduledPrecision String   @default("DAY")
+  /// 日時が未確定・変更含みかどうか
+  isTentative        Boolean  @default(false)
+
+  /// 発表主体（日本銀行 / トヨタ自動車 …）
+  publisher  String
+  /// 一次情報（公式発表ページ）への URL — SEO と信頼性の要
+  primaryUrl String
+
+  /// 外部予測市場の URL。管理画面から人手で紐付ける（MVP ではAI生成しない）
+  marketUrl   String?
+  /// CTA ボタンに出す市場名（例: Polymarket / Kalshi）
+  marketLabel String?
+  /// 予測市場に出す問いかけ文（「〇〇はどうなる？」）
+  marketQuestion String?
+
+  /// "DRAFT"（AI収集直後・未承認）| "PUBLISHED"（公開）| "ARCHIVED"（終了・却下）
+  status     String @default("DRAFT")
+  /// 注目度 1〜5。一覧の並び順と X 投稿の優先度に使う。
+  importance Int    @default(3)
+
+  /// カンマ区切りタグ（SQLite に配列型がないため）
+  tags String @default("")
+
+  /// 重複排除キー（publisher + 正規化タイトル + 日付 のハッシュ）
+  dedupeKey   String @unique
+  /// 元記事の本文ハッシュ。変化したら再抽出する。
+  contentHash String?
+
+  /// 抽出に使った LLM モデル ID
+  extractionModel      String?
+  /// LLM が申告した抽出の確信度 0.0〜1.0
+  extractionConfidence Float?
+  /// LLM の生レスポンス（デバッグ・監査用）
+  extractionRaw        String?
+
+  categoryId String
+  category   Category @relation(fields: [categoryId], references: [id])
+
+  sourceId String?
+  source   Source? @relation(fields: [sourceId], references: [id])
+
+  publishedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  /// 集計済みの累計 PV（詳細な内訳は DailyStat 側）
+  viewCount        Int @default(0)
+  /// 予測市場リンクの累計クリック数
+  marketClickCount Int @default(0)
+
+  clicks      ClickEvent[]
+  socialPosts SocialPost[]
+  dailyStats  DailyStat[]
+
+  @@index([status, scheduledAt])
+  @@index([categoryId, status, scheduledAt])
+  @@index([scheduledAt])
+}
+
+/// X（旧Twitter）への投稿。AI が下書きを生成し、管理画面から予約・投稿する。
+model SocialPost {
+  id       String @id @default(cuid())
+  eventId  String
+  event    Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  /// 現状 "X" のみ
+  platform String @default("X")
+  /// 投稿本文（URL 含む、280字換算で収まる長さ）
+  body     String
+  /// "DRAFT" | "SCHEDULED" | "POSTED" | "FAILED" | "CANCELED"
+  status   String @default("DRAFT")
+
+  scheduledAt DateTime?
+  postedAt    DateTime?
+  /// 投稿後に X から返る tweet id
+  externalId  String?
+  error       String?
+
+  /// 生成に使ったモデル
+  model String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, scheduledAt])
+  @@index([eventId])
+}
+
+/// 外部リンクのクリック計測（送客トラッキングの一次データ）
+model ClickEvent {
+  id      String @id @default(cuid())
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  /// "MARKET"（予測市場へ）| "SOURCE"（一次情報へ）
+  target   String
+  referrer String?
+  /// 流入元（utm_source / x / google / direct）
+  utmSource String?
+  /// IP+UA の日次ソルト付きハッシュ。個人を特定しない粗い重複排除用。
+  visitorHash String?
+
+  createdAt DateTime @default(now())
+
+  @@index([eventId, target, createdAt])
+  @@index([createdAt])
+}
+
+/// 日次のイベント別集計（管理画面のダッシュボード用）
+model DailyStat {
+  id      String @id @default(cuid())
+  /// YYYY-MM-DD (JST)
+  date    String
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  views        Int @default(0)
+  marketClicks Int @default(0)
+  sourceClicks Int @default(0)
+
+  @@unique([date, eventId])
+  @@index([date])
+}
+
+/// 取得済み記事の台帳。
+/// 同じ記事に対して LLM 抽出を二度走らせないためのコスト防波堤。
+model FetchedItem {
+  id       String  @id @default(cuid())
+  /// 記事 URL の SHA-256（URL 自体は長さがまちまちなのでハッシュを一意キーにする）
+  urlHash  String  @unique
+  url      String
+  sourceId String?
+
+  title String
+  /// タイトル+本文のハッシュ。変化したら再抽出する。
+  contentHash String
+
+  firstSeenAt DateTime  @default(now())
+  lastSeenAt  DateTime  @updatedAt
+  /// 抽出処理を最後に走らせた時刻。null なら未処理。
+  processedAt DateTime?
+
+  /// この記事から作られたイベント数（0 なら「未来イベントなし」と判定済み）
+  eventsProduced Int @default(0)
+  /// LLM が false 判定した理由（デバッグ用）
+  skipReason     String?
+
+  @@index([sourceId, lastSeenAt])
+  @@index([processedAt])
+}
+
+/// 収集バッチの実行ログ
+model IngestRun {
+  id       String  @id @default(cuid())
+  sourceId String?
+  source   Source? @relation(fields: [sourceId], references: [id])
+
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  /// "RUNNING" | "SUCCESS" | "FAILED"
+  status     String    @default("RUNNING")
+
+  itemsFetched   Int @default(0)
+  itemsExtracted Int @default(0)
+  eventsCreated  Int @default(0)
+  eventsUpdated  Int @default(0)
+  duplicates     Int @default(0)
+
+  error String?
+  log   String?
+
+  @@index([startedAt])
+}

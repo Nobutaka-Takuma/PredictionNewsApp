@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans:
+    "Hiragino Kaku Gothic ProN", "Hiragino Sans", Meiryo, system-ui,
+    -apple-system, "Segoe UI", sans-serif;
+
+  --color-ink-50: oklch(0.98 0.004 260);
+  --color-ink-100: oklch(0.95 0.006 260);
+  --color-ink-200: oklch(0.9 0.008 260);
+  --color-ink-300: oklch(0.8 0.01 260);
+  --color-ink-400: oklch(0.65 0.014 260);
+  --color-ink-500: oklch(0.52 0.016 260);
+  --color-ink-600: oklch(0.42 0.018 260);
+  --color-ink-700: oklch(0.33 0.02 260);
+  --color-ink-800: oklch(0.24 0.02 260);
+  --color-ink-900: oklch(0.17 0.02 262);
+
+  --color-accent-400: oklch(0.72 0.16 250);
+  --color-accent-500: oklch(0.62 0.19 252);
+  --color-accent-600: oklch(0.53 0.2 254);
+  --color-accent-700: oklch(0.45 0.18 254);
+}
+
+:root {
+  color-scheme: light;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  background-color: var(--color-ink-50);
+  color: var(--color-ink-900);
+  font-family: var(--font-sans);
+  line-height: 1.75;
+  font-feature-settings: "palt" 1;
+}
+
+/* 日本語の見出しは行間を詰めたほうが締まって見える */
+h1,
+h2,
+h3 {
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+}
+
+a {
+  color: inherit;
+}
+
+/* キーボード操作時のフォーカスをはっきり見せる */
+:focus-visible {
+  outline: 2px solid var(--color-accent-500);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
