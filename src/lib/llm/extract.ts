@@ -31,7 +31,7 @@ const ExtractedEventSchema = z.object({
   body: z
     .string()
     .describe(
-      "詳細ページ本文。日本語300〜600字。背景、当日何が発表されるのか、注目点を平易に説明する。原文に無い数値や結果の予想は書かない。",
+      "詳細ページ本文。日本語300〜600字。背景、当日何が発表されるのか、注目点を平易に説明する。原文に無い数値や結果の予想は書かない。予定表の1行など元情報が乏しく、書くと憶測になる場合は空文字にする。",
     ),
   scheduledDate: z
     .string()
@@ -119,7 +119,7 @@ const SYSTEM_PROMPT = `あなたは日本の「未来イベントデータベー
 marketQuestion は、読者に「あなたの予想は？」と問いかけるための一文です。
 結論を書かず、答えが分かれる論点を突いてください（例:「日銀は3月会合で利上げを決めるか？」）。`;
 
-function buildUserPrompt(input: ExtractionInput): string {
+function buildArticlePrompt(input: ExtractionInput): string {
   const parts = [
     `【発表主体（ソース登録上）】${input.sourcePublisher}`,
     `【取得元URL】${input.url}`,
@@ -139,6 +139,40 @@ function buildUserPrompt(input: ExtractionInput): string {
 「本日の日付」より後に起こる予定だけが対象です。それより前の日付しか含まれない場合は containsFutureEvent = false にしてください。`;
 }
 
+/**
+ * 予定表ページ用のプロンプト。
+ *
+ * 記事と違い、1ページに数十件の予定が表形式で並んでいる。
+ * 「1行 = 1イベント」であることと、行に無い背景を書かないことを明示する。
+ */
+function buildCalendarPrompt(input: ExtractionInput): string {
+  const window = input.window
+    ? `【対象期間】${input.window.start} 〜 ${input.window.end}`
+    : null;
+
+  const parts = [
+    `【発表主体（ソース登録上）】${input.sourcePublisher}`,
+    `【取得元URL】${input.url}`,
+    `【本日の日付（日本時間）】${input.today}`,
+    window,
+    "",
+    `【ページ名】\n${input.title}`,
+    "",
+    `【予定表の内容】\n${truncate(input.content, 24000)}`,
+  ].filter(Boolean);
+
+  return `${parts.join("\n")}
+
+これは予定表ページです。表の各行がひとつの予定にあたります。
+
+- 「本日の日付」より後の予定だけを抽出してください。過去の行は無視します。
+- 表の1行から読み取れる以上のことを書かないでください。背景説明が書けない場合、body は空文字で構いません。憶測で埋めないこと。
+- 発表時刻の列（8:50、14:00 など）があれば precision を EXACT にし、scheduledTime に入れてください。
+- 同じ統計の「1次速報」「2次速報」のように別日程で複数回あるものは、それぞれ別のイベントにしてください。
+- 抽出するのは最大${input.maxEvents ?? 30}件までとし、それを超える場合は一般読者の関心が高いもの（全国紙が報じる規模のもの）を優先してください。
+- 予定が1件も無い場合は containsFutureEvent = false にしてください。`;
+}
+
 export interface ExtractionInput {
   title: string;
   content: string;
@@ -147,6 +181,12 @@ export interface ExtractionInput {
   publishedAt?: Date | null;
   /** YYYY-MM-DD (JST) — 「未来かどうか」の判定基準日 */
   today: string;
+  /** "article"（記事から拾う）か "calendar"（予定表から拾う）か */
+  inputKind?: "article" | "calendar";
+  /** 予定表の対象期間（プロンプトに明示して範囲外を弾く） */
+  window?: { start: string; end: string };
+  /** 予定表から取り出す上限件数 */
+  maxEvents?: number;
 }
 
 export interface ExtractionOutcome {
@@ -170,10 +210,16 @@ export async function extractEvents(
   input: ExtractionInput,
 ): Promise<ExtractionOutcome> {
   const client = getAnthropic();
+  const isCalendar = input.inputKind === "calendar";
 
-  const message = await client.beta.messages.parse({
+  // ストリーミングで受ける。
+  // 予定表は1回で数十件返すため max_tokens を大きく取る必要があり、
+  // SDK は非ストリーミングで max_tokens が約21000を超えるとエラーにする
+  // （10分のリクエストタイムアウトを超えうるため）。
+  // 記事側も含めて経路を1本に揃えておく。
+  const stream = client.beta.messages.stream({
     model: MODEL,
-    max_tokens: 16000,
+    max_tokens: isCalendar ? 32000 : 16000,
     betas: [FALLBACK_BETA],
     // 拒否された場合は Anthropic 側が適切な代替モデルへ自動で回す
     fallbacks: "default",
@@ -189,8 +235,17 @@ export async function extractEvents(
         cache_control: { type: "ephemeral" },
       },
     ],
-    messages: [{ role: "user", content: buildUserPrompt(input) }],
+    messages: [
+      {
+        role: "user",
+        content: isCalendar
+          ? buildCalendarPrompt(input)
+          : buildArticlePrompt(input),
+      },
+    ],
   });
+
+  const message = await stream.finalMessage();
 
   const usage = {
     inputTokens: message.usage?.input_tokens ?? 0,

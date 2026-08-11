@@ -2,6 +2,7 @@ import Parser from "rss-parser";
 import * as cheerio from "cheerio";
 import { normalizeText, sha256, truncate } from "../text";
 import { SourceKind } from "../constants";
+import { resolveUrlTemplate } from "./url-template";
 
 /** クローラの名乗り。運用者の連絡先を入れておくと相手先に迷惑をかけにくい。 */
 const USER_AGENT =
@@ -128,6 +129,112 @@ export async function fetchHtmlItems(
   });
 }
 
+/* ------------------------------------------------ 予定表（CALENDAR）系 */
+
+/** 予定表本体が入っていそうな領域の候補。上から順に試す。 */
+const MAIN_REGION_SELECTORS = [
+  "main",
+  "[role=main]",
+  "#main",
+  "#contents",
+  ".contents",
+  "article",
+  "#content",
+  ".content",
+];
+
+/**
+ * 予定表ページを LLM に渡せるテキストへ変換する。
+ *
+ * 単純な .text() では表の列構造が消え、「9月19日」と「消費者物価指数」と
+ * 「8:30」が地の文として繋がってしまい、どの日付がどの統計のものか
+ * 判別できなくなる。表は行ごとに `セル | セル | セル` へ落として構造を残す。
+ */
+export function htmlToStructuredText(
+  html: string,
+  contentSelector?: string | null,
+): string {
+  const $ = cheerio.load(html);
+  $("script, style, noscript, iframe, form, nav, header, footer, aside").remove();
+
+  let root = contentSelector ? $(contentSelector).first() : $();
+  if (root.length === 0) {
+    for (const selector of MAIN_REGION_SELECTORS) {
+      const candidate = $(selector).first();
+      if (candidate.length > 0 && candidate.text().trim().length > 200) {
+        root = candidate;
+        break;
+      }
+    }
+  }
+  if (root.length === 0) root = $("body");
+
+  // 表は行単位でパイプ区切りに落とす
+  root.find("table").each((_, table) => {
+    const lines: string[] = [];
+    $(table)
+      .find("tr")
+      .each((__, tr) => {
+        const cells = $(tr)
+          .find("th, td")
+          .map((___, cell) => normalizeText($(cell).text()))
+          .get()
+          .filter((text) => text.length > 0);
+        if (cells.length > 0) lines.push(cells.join(" | "));
+      });
+    $(table).replaceWith(`\n${lines.join("\n")}\n`);
+  });
+
+  // 箇条書きと見出しは改行を残さないと1行に潰れる
+  root.find("br").replaceWith("\n");
+  root.find("li, p, div, dt, dd, h1, h2, h3, h4, h5, h6").after("\n");
+
+  return root
+    .text()
+    .split("\n")
+    .map((line) => normalizeText(line))
+    .filter((line) => line.length > 0)
+    .join("\n")
+    .slice(0, 30_000);
+}
+
+export interface CalendarPage {
+  /** テンプレート展開後の実際に取得した URL */
+  url: string;
+  title: string;
+  text: string;
+}
+
+export interface CalendarSourceLike {
+  url: string;
+  contentSelector: string | null;
+  windowDays: number;
+}
+
+/**
+ * 予定表ページを1枚取得する。
+ * RSS/HTML と違い「記事のリスト」ではなく「1枚のテキスト」を返すのがポイントで、
+ * これをそのまま1回の LLM 呼び出しに渡す。
+ */
+export async function fetchCalendarPage(
+  source: CalendarSourceLike,
+  now?: Date,
+): Promise<CalendarPage> {
+  const url = resolveUrlTemplate(source.url, {
+    windowDays: source.windowDays,
+    now,
+  });
+  const html = await httpGet(url);
+  const $ = cheerio.load(html);
+  const title = normalizeText($("title").first().text()) || url;
+
+  return {
+    url,
+    title,
+    text: htmlToStructuredText(html, source.contentSelector),
+  };
+}
+
 /** 記事ページ本文をざっくり抽出する（抜粋が短すぎる場合の補強） */
 export async function fetchArticleBody(url: string): Promise<string> {
   const html = await httpGet(url);
@@ -172,6 +279,11 @@ export async function fetchSourceItems(
         );
       }
       return fetchHtmlItems(source.url, source.itemSelector, source.linkSelector);
+    case SourceKind.CALENDAR:
+      // 予定表はページ単位で扱うため fetchCalendarPage 側で処理する
+      throw new Error(
+        "CALENDAR ソースは fetchCalendarPage を使ってください",
+      );
     case SourceKind.MANUAL:
       return [];
     default:

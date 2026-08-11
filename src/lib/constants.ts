@@ -14,8 +14,19 @@ export const EventStatus = {
 export type EventStatus = (typeof EventStatus)[keyof typeof EventStatus];
 
 export const SourceKind = {
+  /** RSS / Atom フィード。1アイテム = 1記事。 */
   RSS: "RSS",
+  /** HTML の記事一覧ページ。行にリンクがあるものだけを拾う。 */
   HTML: "HTML",
+  /**
+   * 予定表ページ。1ページに数十件の予定が表形式で並ぶもの
+   * （e-Stat 公表予定、日銀 公表予定、国会日程など）。
+   *
+   * RSS/HTML と決定的に違うのは LLM の呼び出し単位。
+   * 行ごとに呼ぶと1ページで数十回になるので、ページ全体を1回で渡す。
+   */
+  CALENDAR: "CALENDAR",
+  /** 人手登録専用。収集バッチは巡回しない。 */
   MANUAL: "MANUAL",
 } as const;
 export type SourceKind = (typeof SourceKind)[keyof typeof SourceKind];

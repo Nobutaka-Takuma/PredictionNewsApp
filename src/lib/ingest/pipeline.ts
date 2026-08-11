@@ -3,6 +3,7 @@ import {
   EventStatus,
   IngestStatus,
   SchedulePrecision,
+  SourceKind,
 } from "../constants";
 import { jstDateKey, todayKey } from "../datetime";
 import {
@@ -21,10 +22,12 @@ import {
 import {
   contentHashOf,
   fetchArticleBody,
+  fetchCalendarPage,
   fetchSourceItems,
   urlHash,
   type FetchedArticle,
 } from "./fetchers";
+import { windowLabel } from "./url-template";
 
 export interface IngestOptions {
   /** 1ソースあたり処理する記事の上限。LLM コストの上限を握るためのつまみ。 */
@@ -35,6 +38,10 @@ export interface IngestOptions {
   dryRun?: boolean;
   /** 特定ソースだけ回す */
   sourceId?: string;
+  /** 特定種別だけ回す（例: 予定表だけ日次で回す） */
+  kind?: string;
+  /** 基準日時（テスト用） */
+  now?: Date;
 }
 
 export interface IngestSummary {
@@ -50,19 +57,26 @@ export interface IngestSummary {
 
 const DEFAULT_MAX_ITEMS = Number(process.env.INGEST_MAX_ITEMS_PER_SOURCE ?? 25);
 
+/** 予定表1ページから取り出すイベント数の上限 */
+const CALENDAR_MAX_EVENTS = Number(process.env.INGEST_CALENDAR_MAX_EVENTS ?? 30);
+
+type SourceRecord = Awaited<ReturnType<typeof prisma.source.findMany>>[number];
+type CategoryMap = Map<string, { id: string; slug: string }>;
+
 /**
  * 収集パイプライン本体。
  *
- *   ソース一覧取得 → 既知記事のスキップ → LLM で構造化 → 重複排除 → DRAFT で保存
+ *   ソース取得 → 既知分のスキップ → LLM で構造化 → 重複排除 → DRAFT で保存
+ *
+ * ソース種別で2経路に分かれる。
+ *   RSS / HTML … 記事1件 = LLM 1回
+ *   CALENDAR   … 予定表ページ1枚 = LLM 1回（数十件まとめて返る）
  *
  * 保存されたイベントは必ず DRAFT。公開は管理画面での人手の承認を通す。
  */
 export async function runIngest(
   options: IngestOptions = {},
 ): Promise<IngestSummary> {
-  const maxItems = options.maxItemsPerSource ?? DEFAULT_MAX_ITEMS;
-  const minContentLength = options.minContentLength ?? 400;
-
   const summary: IngestSummary = {
     sources: 0,
     itemsFetched: 0,
@@ -78,17 +92,20 @@ export async function runIngest(
     where: {
       enabled: true,
       ...(options.sourceId ? { id: options.sourceId } : {}),
-      kind: { not: "MANUAL" },
+      // 種別指定が無いときは MANUAL 以外すべて
+      kind: options.kind ?? { not: SourceKind.MANUAL },
     },
   });
 
   const categories = await prisma.category.findMany();
-  const categoryBySlug = new Map(categories.map((c) => [c.slug, c]));
   if (categories.length === 0) {
     throw new Error(
       "カテゴリが未登録です。先に `npm run db:seed` を実行してください。",
     );
   }
+  const categoryBySlug: CategoryMap = new Map(
+    categories.map((c) => [c.slug, c]),
+  );
 
   for (const source of sources) {
     summary.sources++;
@@ -108,46 +125,24 @@ export async function runIngest(
     const logLines: string[] = [];
 
     try {
-      const items = (await fetchSourceItems(source)).slice(0, maxItems);
-      runStats.itemsFetched = items.length;
-      summary.itemsFetched += items.length;
-
-      for (const item of items) {
-        try {
-          const outcome = await processItem({
-            item,
-            source,
-            categoryBySlug,
-            minContentLength,
-            dryRun: options.dryRun ?? false,
-          });
-
-          if (outcome.skipped) {
-            logLines.push(`skip: ${item.title} (${outcome.reason})`);
-            continue;
-          }
-          if (outcome.refused) {
-            summary.refusals++;
-            logLines.push(`refused: ${item.title}`);
-            continue;
-          }
-
-          runStats.itemsExtracted++;
-          runStats.eventsCreated += outcome.created;
-          runStats.eventsUpdated += outcome.updated;
-          runStats.duplicates += outcome.duplicates;
-          summary.itemsExtracted++;
-          summary.eventsCreated += outcome.created;
-          summary.eventsUpdated += outcome.updated;
-          summary.duplicates += outcome.duplicates;
-          logLines.push(
-            `ok: ${item.title} → +${outcome.created} / ~${outcome.updated} / dup${outcome.duplicates}`,
-          );
-        } catch (err) {
-          const msg = `item error (${item.url}): ${errorMessage(err)}`;
-          summary.errors.push(msg);
-          logLines.push(msg);
-        }
+      if (source.kind === SourceKind.CALENDAR) {
+        await ingestCalendarSource({
+          source,
+          categoryBySlug,
+          options,
+          summary,
+          runStats,
+          logLines,
+        });
+      } else {
+        await ingestArticleSource({
+          source,
+          categoryBySlug,
+          options,
+          summary,
+          runStats,
+          logLines,
+        });
       }
 
       if (!options.dryRun && run) {
@@ -166,8 +161,8 @@ export async function runIngest(
         });
       }
     } catch (err) {
-      const msg = `source error (${source.name}): ${errorMessage(err)}`;
-      summary.errors.push(msg);
+      const message = `source error (${source.name}): ${errorMessage(err)}`;
+      summary.errors.push(message);
       if (!options.dryRun && run) {
         await prisma.ingestRun.update({
           where: { id: run.id },
@@ -193,19 +188,206 @@ export async function runIngest(
   return summary;
 }
 
-interface ProcessItemArgs {
-  item: FetchedArticle;
-  source: {
-    id: string;
-    publisher: string;
-    defaultCategorySlug: string | null;
+interface SourceRunContext {
+  source: SourceRecord;
+  categoryBySlug: CategoryMap;
+  options: IngestOptions;
+  summary: IngestSummary;
+  runStats: {
+    itemsFetched: number;
+    itemsExtracted: number;
+    eventsCreated: number;
+    eventsUpdated: number;
+    duplicates: number;
   };
-  categoryBySlug: Map<string, { id: string; slug: string }>;
-  minContentLength: number;
-  dryRun: boolean;
+  logLines: string[];
 }
 
-interface ProcessItemResult {
+/* -------------------------------------------------- RSS / HTML（記事） */
+
+async function ingestArticleSource(ctx: SourceRunContext): Promise<void> {
+  const { source, categoryBySlug, options, summary, runStats, logLines } = ctx;
+  const maxItems = options.maxItemsPerSource ?? DEFAULT_MAX_ITEMS;
+  const minContentLength = options.minContentLength ?? 400;
+
+  const items = (await fetchSourceItems(source)).slice(0, maxItems);
+  runStats.itemsFetched = items.length;
+  summary.itemsFetched += items.length;
+
+  for (const item of items) {
+    try {
+      const outcome = await processArticle({
+        item,
+        source,
+        categoryBySlug,
+        minContentLength,
+        dryRun: options.dryRun ?? false,
+        now: options.now,
+      });
+
+      if (outcome.skipped) {
+        logLines.push(`skip: ${item.title} (${outcome.reason})`);
+        continue;
+      }
+      if (outcome.refused) {
+        summary.refusals++;
+        logLines.push(`refused: ${item.title}`);
+        continue;
+      }
+
+      runStats.itemsExtracted++;
+      runStats.eventsCreated += outcome.created;
+      runStats.eventsUpdated += outcome.updated;
+      runStats.duplicates += outcome.duplicates;
+      summary.itemsExtracted++;
+      summary.eventsCreated += outcome.created;
+      summary.eventsUpdated += outcome.updated;
+      summary.duplicates += outcome.duplicates;
+      logLines.push(
+        `ok: ${item.title} → +${outcome.created} / ~${outcome.updated} / dup${outcome.duplicates}`,
+      );
+    } catch (err) {
+      const message = `item error (${item.url}): ${errorMessage(err)}`;
+      summary.errors.push(message);
+      logLines.push(message);
+    }
+  }
+}
+
+/* ------------------------------------------------------ CALENDAR（予定表） */
+
+/**
+ * 予定表ソースを1ページ取得して、まとめて1回だけ LLM に渡す。
+ *
+ * 行ごとに呼ぶと e-Stat の2週間分で数十回になり、記事収集の何倍もの
+ * コストがかかる。ページ全体を1回で処理するのがこの経路の要点。
+ */
+async function ingestCalendarSource(ctx: SourceRunContext): Promise<void> {
+  const { source, categoryBySlug, options, summary, runStats, logLines } = ctx;
+
+  const page = await fetchCalendarPage(
+    {
+      url: source.url,
+      contentSelector: source.contentSelector,
+      windowDays: source.windowDays,
+    },
+    options.now,
+  );
+
+  runStats.itemsFetched = 1;
+  summary.itemsFetched += 1;
+
+  if (page.text.length < 50) {
+    logLines.push(
+      `skip: ${page.url} (本文が取れませんでした。contentSelector の見直しが必要かもしれません)`,
+    );
+    return;
+  }
+
+  const pageHash = contentHashOf(page.title, page.text);
+  // テンプレート展開前の URL をキーにする。展開後は日付が入って毎日変わるため、
+  // それをキーにすると「内容が同じでも毎日 LLM を呼ぶ」ことになる。
+  const ledgerKey = urlHash(source.url);
+  const existing = await prisma.fetchedItem.findUnique({
+    where: { urlHash: ledgerKey },
+  });
+
+  if (existing?.processedAt && existing.contentHash === pageHash) {
+    if (!options.dryRun) {
+      await prisma.fetchedItem.update({
+        where: { urlHash: ledgerKey },
+        data: { lastSeenAt: new Date() },
+      });
+    }
+    logLines.push(`skip: ${page.url} (前回から内容に変化なし)`);
+    return;
+  }
+
+  const today = todayKey();
+  const outcome = await extractEvents({
+    title: page.title,
+    content: page.text,
+    url: page.url,
+    sourcePublisher: source.publisher,
+    today,
+    inputKind: "calendar",
+    window: windowLabel({ windowDays: source.windowDays, now: options.now }),
+    maxEvents: CALENDAR_MAX_EVENTS,
+  });
+
+  if (outcome.refused) {
+    summary.refusals++;
+    logLines.push(`refused: ${page.url}`);
+    return;
+  }
+
+  const result = outcome.result;
+  if (!result || !result.containsFutureEvent || result.events.length === 0) {
+    if (!options.dryRun) {
+      await upsertFetchedItem({
+        ledgerKey,
+        url: page.url,
+        sourceId: source.id,
+        title: page.title,
+        contentHash: pageHash,
+        eventsProduced: 0,
+        skipReason: result?.reason ?? "no future event",
+      });
+    }
+    logLines.push(`skip: ${page.url} (${result?.reason ?? "予定なし"})`);
+    return;
+  }
+
+  const persisted = await persistExtractedEvents({
+    events: result.events,
+    source,
+    categoryBySlug,
+    primaryUrl: page.url,
+    contentHash: pageHash,
+    model: outcome.model,
+    raw: outcome.raw,
+    today,
+    dryRun: options.dryRun ?? false,
+  });
+
+  runStats.itemsExtracted++;
+  runStats.eventsCreated += persisted.created;
+  runStats.eventsUpdated += persisted.updated;
+  runStats.duplicates += persisted.duplicates;
+  summary.itemsExtracted++;
+  summary.eventsCreated += persisted.created;
+  summary.eventsUpdated += persisted.updated;
+  summary.duplicates += persisted.duplicates;
+
+  if (!options.dryRun) {
+    await upsertFetchedItem({
+      ledgerKey,
+      url: page.url,
+      sourceId: source.id,
+      title: page.title,
+      contentHash: pageHash,
+      eventsProduced: persisted.created,
+      skipReason: null,
+    });
+  }
+
+  logLines.push(
+    `ok: ${page.url} → 抽出${result.events.length} / 新規${persisted.created} / 更新${persisted.updated} / 重複${persisted.duplicates}`,
+  );
+}
+
+/* ------------------------------------------------------------ 記事1件の処理 */
+
+interface ProcessArticleArgs {
+  item: FetchedArticle;
+  source: SourceRecord;
+  categoryBySlug: CategoryMap;
+  minContentLength: number;
+  dryRun: boolean;
+  now?: Date;
+}
+
+interface ProcessResult {
   skipped: boolean;
   reason?: string;
   refused: boolean;
@@ -214,9 +396,9 @@ interface ProcessItemResult {
   duplicates: number;
 }
 
-async function processItem(args: ProcessItemArgs): Promise<ProcessItemResult> {
+async function processArticle(args: ProcessArticleArgs): Promise<ProcessResult> {
   const { item, source, categoryBySlug, minContentLength, dryRun } = args;
-  const empty: ProcessItemResult = {
+  const empty: ProcessResult = {
     skipped: false,
     refused: false,
     created: 0,
@@ -224,7 +406,7 @@ async function processItem(args: ProcessItemArgs): Promise<ProcessItemResult> {
     duplicates: 0,
   };
 
-  const uHash = urlHash(item.url);
+  const ledgerKey = urlHash(item.url);
 
   // 抜粋が薄いときだけ本文を取りに行く（相手サーバへの負荷とコストを抑える）
   let content = item.content;
@@ -239,14 +421,14 @@ async function processItem(args: ProcessItemArgs): Promise<ProcessItemResult> {
   const cHash = contentHashOf(item.title, content);
 
   const existing = await prisma.fetchedItem.findUnique({
-    where: { urlHash: uHash },
+    where: { urlHash: ledgerKey },
   });
 
   // 内容が変わっていない既処理記事は LLM を呼ばずに終える
   if (existing?.processedAt && existing.contentHash === cHash) {
     if (!dryRun) {
       await prisma.fetchedItem.update({
-        where: { urlHash: uHash },
+        where: { urlHash: ledgerKey },
         data: { lastSeenAt: new Date() },
       });
     }
@@ -261,17 +443,16 @@ async function processItem(args: ProcessItemArgs): Promise<ProcessItemResult> {
     sourcePublisher: source.publisher,
     publishedAt: item.publishedAt,
     today,
+    inputKind: "article",
   });
 
-  if (outcome.refused) {
-    return { ...empty, refused: true };
-  }
+  if (outcome.refused) return { ...empty, refused: true };
 
   const result = outcome.result;
   if (!result || !result.containsFutureEvent || result.events.length === 0) {
     if (!dryRun) {
       await upsertFetchedItem({
-        uHash,
+        ledgerKey,
         url: item.url,
         sourceId: source.id,
         title: item.title,
@@ -287,17 +468,69 @@ async function processItem(args: ProcessItemArgs): Promise<ProcessItemResult> {
     };
   }
 
+  const persisted = await persistExtractedEvents({
+    events: result.events,
+    source,
+    categoryBySlug,
+    primaryUrl: item.url,
+    contentHash: cHash,
+    model: outcome.model,
+    raw: outcome.raw,
+    today,
+    dryRun,
+  });
+
+  if (!dryRun) {
+    await upsertFetchedItem({
+      ledgerKey,
+      url: item.url,
+      sourceId: source.id,
+      title: item.title,
+      contentHash: cHash,
+      eventsProduced: persisted.created,
+      skipReason: null,
+    });
+  }
+
+  return { ...empty, ...persisted };
+}
+
+/* --------------------------------------------------- 抽出結果の共通保存処理 */
+
+interface PersistArgs {
+  events: ExtractedEvent[];
+  source: SourceRecord;
+  categoryBySlug: CategoryMap;
+  /** 一次情報として表示する URL */
+  primaryUrl: string;
+  contentHash: string;
+  model: string;
+  raw: string | null;
+  today: string;
+  dryRun: boolean;
+}
+
+/**
+ * 抽出済みイベントを DRAFT として保存する。
+ * 記事経路と予定表経路で共通。重複排除もここに集約している。
+ */
+async function persistExtractedEvents(args: PersistArgs): Promise<{
+  created: number;
+  updated: number;
+  duplicates: number;
+}> {
+  const { source, categoryBySlug, primaryUrl, contentHash, today, dryRun } =
+    args;
+
   let created = 0;
   let updated = 0;
   let duplicates = 0;
 
-  for (const rawEvent of result.events) {
+  for (const rawEvent of args.events) {
     const event = sanitizeExtractedEvent(rawEvent);
     const scheduledAt = buildScheduledAt(event);
-    if (!scheduledAt) {
-      duplicates += 0;
-      continue;
-    }
+    if (!scheduledAt) continue;
+
     // 過去日は保存しない（LLM が取りこぼした場合の最終防衛線）
     if (jstDateKey(scheduledAt) < today) continue;
 
@@ -326,8 +559,8 @@ async function processItem(args: ProcessItemArgs): Promise<ProcessItemResult> {
       await prisma.event.update({
         where: { id: exact.id },
         data: {
-          primaryUrl: exact.primaryUrl || item.url,
-          contentHash: cHash,
+          primaryUrl: exact.primaryUrl || primaryUrl,
+          contentHash,
         },
       });
       updated++;
@@ -351,26 +584,28 @@ async function processItem(args: ProcessItemArgs): Promise<ProcessItemResult> {
         (await prisma.event.count({ where: { slug: candidate } })) > 0,
     );
 
+    const body = event.body.trim();
+
     await prisma.event.create({
       data: {
         slug,
         title: truncate(event.title, 120),
         summary: truncate(event.summary, 200),
-        body: event.body,
+        body: body.length > 0 ? body : null,
         scheduledAt,
         scheduledPrecision: event.precision,
         isTentative: event.isTentative,
         publisher: event.publisher,
-        primaryUrl: item.url,
+        primaryUrl,
         marketQuestion: event.marketQuestion,
         status: EventStatus.DRAFT,
         importance: event.importance,
         tags: event.tags.join(","),
         dedupeKey,
-        contentHash: cHash,
-        extractionModel: outcome.model,
+        contentHash,
+        extractionModel: args.model,
         extractionConfidence: event.confidence,
-        extractionRaw: outcome.raw?.slice(0, 20_000),
+        extractionRaw: args.raw?.slice(0, 20_000),
         categoryId: category.id,
         sourceId: source.id,
       },
@@ -378,23 +613,11 @@ async function processItem(args: ProcessItemArgs): Promise<ProcessItemResult> {
     created++;
   }
 
-  if (!dryRun) {
-    await upsertFetchedItem({
-      uHash,
-      url: item.url,
-      sourceId: source.id,
-      title: item.title,
-      contentHash: cHash,
-      eventsProduced: created,
-      skipReason: null,
-    });
-  }
-
-  return { ...empty, created, updated, duplicates };
+  return { created, updated, duplicates };
 }
 
 async function upsertFetchedItem(data: {
-  uHash: string;
+  ledgerKey: string;
   url: string;
   sourceId: string;
   title: string;
@@ -403,9 +626,9 @@ async function upsertFetchedItem(data: {
   skipReason: string | null;
 }) {
   await prisma.fetchedItem.upsert({
-    where: { urlHash: data.uHash },
+    where: { urlHash: data.ledgerKey },
     create: {
-      urlHash: data.uHash,
+      urlHash: data.ledgerKey,
       url: data.url,
       sourceId: data.sourceId,
       title: truncate(data.title, 300),
@@ -415,6 +638,7 @@ async function upsertFetchedItem(data: {
       skipReason: data.skipReason,
     },
     update: {
+      url: data.url,
       contentHash: data.contentHash,
       processedAt: new Date(),
       eventsProduced: data.eventsProduced,
@@ -445,9 +669,12 @@ async function findNearDuplicate(params: {
     take: 50,
   });
 
-  for (const c of candidates) {
-    if (similarity(c.title, params.title) >= DUPLICATE_SIMILARITY_THRESHOLD) {
-      return c;
+  for (const candidate of candidates) {
+    if (
+      similarity(candidate.title, params.title) >=
+      DUPLICATE_SIMILARITY_THRESHOLD
+    ) {
+      return candidate;
     }
   }
   return null;

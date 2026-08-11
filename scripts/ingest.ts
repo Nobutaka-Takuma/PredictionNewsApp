@@ -1,9 +1,10 @@
 /**
  * 収集バッチを手元から実行する。
  *
- *   npm run ingest                 … 全ソースを巡回
- *   npm run ingest -- --dry-run    … DBに書かず、何件取れるかだけ見る
- *   npm run ingest -- --max=5      … 1ソースあたり5件まで（LLMコストの試算用）
+ *   npm run ingest                      … 全ソースを巡回
+ *   npm run ingest -- --kind=CALENDAR   … 予定表だけ（今週・来週を埋める用）
+ *   npm run ingest -- --dry-run         … DBに書かず、何件取れるかだけ見る
+ *   npm run ingest -- --max=5           … 1ソースあたり5件まで（LLMコストの試算用）
  *   npm run ingest -- --source=<id>
  */
 try {
@@ -23,6 +24,7 @@ async function main() {
   const dryRun = process.argv.includes("--dry-run");
   const max = flag("max");
   const sourceId = flag("source");
+  const kind = flag("kind");
 
   if (!process.env.ANTHROPIC_API_KEY) {
     console.error(
@@ -39,6 +41,7 @@ async function main() {
   const summary = await runIngest({
     dryRun,
     sourceId,
+    kind,
     maxItemsPerSource: max ? Number(max) : undefined,
   });
 

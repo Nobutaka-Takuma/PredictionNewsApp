@@ -18,9 +18,10 @@ generator client {
 model Source {
   id          String  @id @default(cuid())
   name        String
-  /// RSS のフィード URL、または HTML の一覧ページ URL
+  /// RSS のフィード URL、HTML 一覧ページ URL、または
+  /// CALENDAR の URL テンプレート（{{start.date}} 等のプレースホルダを含みうる）
   url         String  @unique
-  /// "RSS" | "HTML" | "MANUAL"
+  /// "RSS" | "HTML" | "CALENDAR" | "MANUAL"
   kind        String  @default("RSS")
   /// 発表主体の表示名（例: 日本銀行 / 総務省 / トヨタ自動車）
   publisher   String
@@ -29,6 +30,12 @@ model Source {
   /// HTML ソース用: 一覧アイテムを選択する CSS セレクタ
   itemSelector String?
   linkSelector String?
+  /// CALENDAR ソース用: 予定表本体を含む領域の CSS セレクタ。
+  /// 未指定なら main / article などを自動で探す。
+  contentSelector String?
+  /// CALENDAR ソース用: 今日から何日先までを取りに行くか。
+  /// url に {{end.date}} などのプレースホルダがある場合の期間計算に使う。
+  windowDays  Int     @default(14)
   enabled     Boolean @default(true)
 
   lastFetchedAt DateTime?

@@ -11,8 +11,10 @@ export const maxDuration = 300;
  * 収集バッチのエントリポイント。
  *
  *   curl -H "Authorization: Bearer $CRON_SECRET" https://<host>/api/cron/ingest
+ *   curl -H "Authorization: Bearer $CRON_SECRET" https://<host>/api/cron/ingest?kind=CALENDAR
  *
- * Vercel Cron / GitHub Actions などから1日数回叩く想定。
+ * Vercel Cron / GitHub Actions などから叩く想定。
+ * 予定表（CALENDAR）は日次、プレスリリース系はもう少し低頻度でよい。
  */
 export async function GET(request: Request) {
   if (!checkCronSecret(request)) {
@@ -27,11 +29,15 @@ export async function GET(request: Request) {
 
   const url = new URL(request.url);
   const sourceId = url.searchParams.get("sourceId") ?? undefined;
+  // ?kind=CALENDAR で予定表だけを回せる。国会日程のように日次で更新したい
+  // ソースと、月次で十分なプレスリリース系とで頻度を分けるため。
+  const kind = url.searchParams.get("kind") ?? undefined;
   const maxItems = url.searchParams.get("maxItems");
 
   try {
     const summary = await runIngest({
       sourceId,
+      kind,
       maxItemsPerSource: maxItems ? Number(maxItems) : undefined,
     });
     return NextResponse.json({ ok: true, summary });

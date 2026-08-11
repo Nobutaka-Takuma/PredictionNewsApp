@@ -22,6 +22,7 @@ import {
   composePostBody,
   generatePostDrafts,
 } from "@/lib/llm/social-copy";
+import { resolveUrlTemplate } from "@/lib/ingest/url-template";
 import { requireAdmin } from "./guard";
 
 export type ActionState = { ok: boolean; message: string } | null;
@@ -374,9 +375,24 @@ export async function createSourceAction(
       message: "HTMLソースには itemSelector（CSSセレクタ）が必要です。",
     };
   }
+  if (kind === SourceKind.CALENDAR) {
+    // テンプレート変数を展開した結果が URL として妥当かを先に確かめる。
+    // 壊れたテンプレートは実行時まで気づけないため、登録時点で弾く。
+    try {
+      new URL(resolveUrlTemplate(url, { windowDays: 14 }));
+    } catch {
+      return {
+        ok: false,
+        message:
+          "URLテンプレートを展開した結果が正しいURLになりません。プレースホルダの綴りを確認してください。",
+      };
+    }
+  }
 
   const exists = await prisma.source.findUnique({ where: { url } });
   if (exists) return { ok: false, message: "そのURLは登録済みです。" };
+
+  const windowDays = Number(formData.get("windowDays") ?? 14);
 
   await prisma.source.create({
     data: {
@@ -388,6 +404,12 @@ export async function createSourceAction(
         String(formData.get("defaultCategorySlug") ?? "").trim() || null,
       itemSelector: String(formData.get("itemSelector") ?? "").trim() || null,
       linkSelector: String(formData.get("linkSelector") ?? "").trim() || null,
+      contentSelector:
+        String(formData.get("contentSelector") ?? "").trim() || null,
+      windowDays:
+        Number.isFinite(windowDays) && windowDays > 0
+          ? Math.min(365, Math.round(windowDays))
+          : 14,
     },
   });
 

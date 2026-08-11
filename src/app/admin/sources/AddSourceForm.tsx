@@ -53,9 +53,19 @@ export function AddSourceForm({
 
       <div>
         <label className={LABEL} htmlFor="url">
-          URL（RSSフィード、または一覧ページ）
+          URL
+          {kind === SourceKind.CALENDAR
+            ? "（{{start.date}} などのプレースホルダを使えます）"
+            : "（RSSフィード、または一覧ページ）"}
         </label>
-        <input id="url" name="url" type="url" required className={FIELD} />
+        <input
+          id="url"
+          name="url"
+          // CALENDAR はテンプレート変数を含むため type=url の検証を通らない
+          type={kind === SourceKind.CALENDAR ? "text" : "url"}
+          required
+          className={FIELD}
+        />
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2">
@@ -71,7 +81,8 @@ export function AddSourceForm({
             className={FIELD}
           >
             <option value={SourceKind.RSS}>RSS / Atom</option>
-            <option value={SourceKind.HTML}>HTML一覧ページ</option>
+            <option value={SourceKind.HTML}>HTML一覧ページ（記事リンク）</option>
+            <option value={SourceKind.CALENDAR}>予定表ページ</option>
           </select>
         </div>
         <div>
@@ -92,6 +103,54 @@ export function AddSourceForm({
           </select>
         </div>
       </div>
+
+      {kind === SourceKind.CALENDAR ? (
+        <div className="space-y-4 rounded-lg bg-ink-100 p-3">
+          <p className="text-xs leading-relaxed text-ink-600">
+            予定表ページは、行ごとではなく
+            <strong>ページ全体を1回のLLM呼び出し</strong>
+            で処理します。表の列構造は保ったまま渡すので、日付・統計名・時刻の
+            対応が崩れません。
+            <br />
+            URLで期間を指定できるサイト（e-Stat
+            など）では、次のプレースホルダが実行日を起点に展開されます:
+            <code className="mx-1 rounded bg-white px-1">
+              {"{{start.year}} {{start.month}} {{start.day}} {{start.date}}"}
+            </code>
+            （<code className="rounded bg-white px-1">end</code>{" "}
+            も同様。ゼロ埋めは{" "}
+            <code className="rounded bg-white px-1">month2</code> /{" "}
+            <code className="rounded bg-white px-1">day2</code>）
+          </p>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className={LABEL} htmlFor="contentSelector">
+                contentSelector（任意・予定表本体の領域）
+              </label>
+              <input
+                id="contentSelector"
+                name="contentSelector"
+                placeholder="#main"
+                className={FIELD}
+              />
+            </div>
+            <div>
+              <label className={LABEL} htmlFor="windowDays">
+                対象期間（日数）
+              </label>
+              <input
+                id="windowDays"
+                name="windowDays"
+                type="number"
+                min={1}
+                max={365}
+                defaultValue={14}
+                className={FIELD}
+              />
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {kind === SourceKind.HTML ? (
         <div className="grid gap-4 rounded-lg bg-ink-100 p-3 sm:grid-cols-2">

@@ -1,5 +1,9 @@
 import { prisma } from "@/lib/db";
 import { formatSchedule } from "@/lib/datetime";
+import {
+  hasTemplatePlaceholders,
+  resolveUrlTemplate,
+} from "@/lib/ingest/url-template";
 import { requireAdmin } from "../guard";
 import { toggleSourceAction } from "../actions";
 import { AddSourceForm } from "./AddSourceForm";
@@ -41,21 +45,46 @@ export default async function AdminSourcesPage() {
               <tr key={source.id} className="align-top">
                 <td className="p-2">
                   <div className="font-medium">{source.name}</div>
-                  <a
-                    href={source.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="block max-w-100 truncate text-xs text-ink-500 hover:underline"
-                  >
-                    {source.url}
-                  </a>
+                  {hasTemplatePlaceholders(source.url) ? (
+                    // テンプレートのままではリンクを開けないので、
+                    // 今日実行したら何を取りに行くかを展開して見せる
+                    <>
+                      <div className="max-w-100 truncate text-xs text-ink-400">
+                        {source.url}
+                      </div>
+                      <a
+                        href={resolveUrlTemplate(source.url, {
+                          windowDays: source.windowDays,
+                        })}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="block max-w-100 truncate text-xs text-ink-500 hover:underline"
+                      >
+                        → 本日の展開結果を開く
+                      </a>
+                    </>
+                  ) : (
+                    <a
+                      href={source.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="block max-w-100 truncate text-xs text-ink-500 hover:underline"
+                    >
+                      {source.url}
+                    </a>
+                  )}
                   {source.lastError ? (
                     <div className="mt-1 text-xs text-rose-600">
                       {source.lastError}
                     </div>
                   ) : null}
                 </td>
-                <td className="p-2 text-xs">{source.kind}</td>
+                <td className="p-2 text-xs">
+                  {source.kind}
+                  {source.kind === "CALENDAR" ? (
+                    <div className="text-ink-400">{source.windowDays}日先まで</div>
+                  ) : null}
+                </td>
                 <td className="p-2 text-xs whitespace-nowrap text-ink-500">
                   {source.lastFetchedAt
                     ? formatSchedule(source.lastFetchedAt, "EXACT")

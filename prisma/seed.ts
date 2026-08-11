@@ -23,9 +23,91 @@ import { buildDedupeKey, slugifyTitle } from "../src/lib/text";
 import { jstDateKey } from "../src/lib/datetime";
 
 /**
- * 収集ソースの初期セット。
- * URL は実在の公開ページだが、サイト改修で変わることがあるので
- * 管理画面から編集できるようにしてある（itemSelector も同様）。
+ * 予定表（CALENDAR）ソース。
+ *
+ * 「今週・来週」を埋める主戦力。新着情報RSSと違い、最初から予定表として
+ * 構造化公開されているページなので歩留まりが桁違いに良い。
+ *
+ * URL に {{start.*}} / {{end.*}} が入っているものは、実行日を起点に
+ * windowDays 日先までの範囲へ展開される（src/lib/ingest/url-template.ts）。
+ */
+const CALENDAR_SOURCES = [
+  {
+    name: "e-Stat 公表予定（政府統計横断）",
+    // 期間を URL クエリで指定できるのがこのソースの強み。
+    // 実行日〜windowDays 日先の公表予定だけを取りに行く。
+    url:
+      "https://www.e-stat.go.jp/release-calendar" +
+      "?startYear={{start.year}}&startMonth={{start.month}}&startDay={{start.day}}" +
+      "&endYear={{end.year}}&endMonth={{end.month}}&endDay={{end.day}}",
+    kind: SourceKind.CALENDAR,
+    publisher: "各府省",
+    defaultCategorySlug: "economy",
+    windowDays: 14,
+  },
+  {
+    name: "内閣府ESRI 景気統計公表予定",
+    url: "https://www.esri.cao.go.jp/jp/stat/stat-schedule.html",
+    kind: SourceKind.CALENDAR,
+    publisher: "内閣府",
+    defaultCategorySlug: "economy",
+    windowDays: 30,
+  },
+  {
+    name: "内閣府ESRI 国民経済計算 公表予定",
+    url: "https://www.esri.cao.go.jp/jp/sna/kouhyou/kouhyou_top.html",
+    kind: SourceKind.CALENDAR,
+    publisher: "内閣府",
+    defaultCategorySlug: "economy",
+    windowDays: 60,
+  },
+  {
+    name: "日本銀行 公表予定",
+    url: "https://www.boj.or.jp/about/calendar/index.htm",
+    kind: SourceKind.CALENDAR,
+    publisher: "日本銀行",
+    defaultCategorySlug: "economy",
+    windowDays: 30,
+  },
+  {
+    name: "日本銀行 金融政策決定会合の日程",
+    url: "https://www.boj.or.jp/mopo/mpmsche_minu/index.htm",
+    kind: SourceKind.CALENDAR,
+    publisher: "日本銀行",
+    defaultCategorySlug: "economy",
+    windowDays: 180,
+  },
+  {
+    // 国会日程は前週後半に固まるため、先の予定は存在しない。日次で回す前提。
+    name: "衆議院 本会議・委員会等",
+    url: "https://www.shugiin.go.jp/internet/index.nsf/html/honkai_top.htm",
+    kind: SourceKind.CALENDAR,
+    publisher: "衆議院",
+    defaultCategorySlug: "politics",
+    windowDays: 14,
+  },
+  {
+    name: "参議院 本日の委員会・調査会等",
+    url: "https://www.sangiin.go.jp/japanese/joho1/kousei/koho/today/iintoday.htm",
+    kind: SourceKind.CALENDAR,
+    publisher: "参議院",
+    defaultCategorySlug: "politics",
+    windowDays: 7,
+  },
+  {
+    name: "FOMC 開催日程（米連邦準備制度）",
+    url: "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    kind: SourceKind.CALENDAR,
+    publisher: "米連邦準備制度理事会",
+    defaultCategorySlug: "economy",
+    windowDays: 180,
+  },
+] as const;
+
+/**
+ * 新着情報（プレスリリース）系ソース。
+ * 未来の予定が本文に埋もれている形式なので歩留まりは落ちるが、
+ * 予定表に載らない単発の発表を拾うために併用する。
  */
 const SOURCES = [
   {
@@ -200,6 +282,18 @@ async function main() {
   }
 
   console.log("収集ソースを投入中...");
+  for (const source of CALENDAR_SOURCES) {
+    await prisma.source.upsert({
+      where: { url: source.url },
+      create: { ...source },
+      update: {
+        name: source.name,
+        publisher: source.publisher,
+        kind: source.kind,
+        windowDays: source.windowDays,
+      },
+    });
+  }
   for (const source of SOURCES) {
     await prisma.source.upsert({
       where: { url: source.url },
@@ -212,7 +306,7 @@ async function main() {
   const categories = await prisma.category.findMany();
   const bySlug = new Map(categories.map((c) => [c.slug, c]));
 
-  for (const sample of SAMPLE_EVENTS) {
+  for (const [index, sample] of SAMPLE_EVENTS.entries()) {
     const category = bySlug.get(sample.categorySlug);
     if (!category) continue;
 
@@ -221,11 +315,14 @@ async function main() {
       "time" in sample && sample.time ? sample.time : "00:00",
     );
     const dateKey = jstDateKey(scheduledAt);
-    const dedupeKey = buildDedupeKey({
+    // サンプルの予定日は実行日からの相対で決まるため、日付を含む dedupeKey を
+    // 使うと seed を回すたびに別イベントとして増えてしまう。
+    // サンプルだけは固定キーにして、日付は更新側で追従させる。
+    const dedupeKey = `sample:${index}:${buildDedupeKey({
       publisher: sample.publisher,
       title: sample.title,
-      dateKey,
-    });
+      dateKey: "fixed",
+    }).slice(0, 16)}`;
 
     await prisma.event.upsert({
       where: { dedupeKey },
@@ -248,7 +345,11 @@ async function main() {
         dedupeKey,
         categoryId: category.id,
       },
-      update: {},
+      // 何度流しても「常に未来の予定」であり続けるように日付と slug を更新する
+      update: {
+        slug: slugifyTitle(sample.title, dateKey),
+        scheduledAt,
+      },
     });
   }
 
